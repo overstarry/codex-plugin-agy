@@ -282,3 +282,53 @@ test("MCP server: background job launch, status check, and clean cancellation vi
   assert.equal(resultRes.structuredContent.job.status, "cancelled");
   assert.ok(fake.readState().interrupts.length >= 1, "Expected turn/interrupt to be sent to fake codex");
 });
+
+test("MCP server: foreground soft timeout auto-promotes to background and status wait clamps timeout_ms", async (t) => {
+  const root = createTempDir("codex-agy-timeout-");
+  const binDir = path.join(root, "bin");
+  const dataDir = path.join(root, "plugin-data");
+  const repoDir = path.join(root, "repo");
+  fs.mkdirSync(repoDir, { recursive: true });
+  initGitRepo(repoDir);
+
+  installFakeCodex(binDir, "ok");
+  const pathEnv = `${binDir}${path.delimiter}${process.env.PATH || ""}`;
+  const client = startMcpTestClient({
+    PATH: pathEnv,
+    PLUGIN_DATA: dataDir,
+    CODEX_AGY_FOREGROUND_TIMEOUT_MS: "500"
+  });
+
+  t.after(async () => {
+    await client.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  await client.request("initialize", { protocolVersion: "2025-03-26", clientInfo: { name: "test", version: "1.0.0" }, capabilities: {} });
+
+  // Foreground call on a slow (5s) task should auto-promote to background after 500ms instead of failing
+  const rescueRes = await client.callTool("codex_rescue", {
+    cwd: repoDir,
+    prompt: "[SLOW_TASK] Long analysis",
+    background: false
+  });
+  assert.equal(rescueRes.isError, false);
+  assert.equal(rescueRes.structuredContent.promotedToBackground, true);
+  const jobId = rescueRes.structuredContent.jobId;
+  assert.ok(jobId);
+
+  // Waiting with an oversized timeout_ms (240000) should clamp to <= 120000 and wake immediately when job finishes
+  const waited = await client.callTool("codex_job_status", {
+    cwd: repoDir,
+    job_id: jobId,
+    wait: true,
+    timeout_ms: 240000
+  });
+  assert.equal(waited.isError, false);
+  assert.equal(waited.structuredContent.timeoutMs, 120000);
+  assert.equal(waited.structuredContent.timeoutClamped, true);
+  assert.equal(waited.structuredContent.job.status, "completed");
+
+  const finalRes = await client.callTool("codex_job_result", { cwd: repoDir, job_id: jobId });
+  assert.match(finalRes.content[0].text, /Slow task finished/);
+});

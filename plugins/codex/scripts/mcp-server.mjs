@@ -54,7 +54,7 @@ const TOOLS = [
   {
     name: "codex_review",
     description:
-      "Run a standard read-only Codex code review (built-in reviewer) against local uncommitted changes or a branch diff. Never edits files.",
+      "Run a standard read-only Codex code review (built-in reviewer) against local uncommitted changes or a branch diff. Never edits files. Foreground runs automatically move to background after 120s to avoid MCP timeouts.",
     inputSchema: {
       type: "object",
       properties: {
@@ -93,7 +93,7 @@ const TOOLS = [
   {
     name: "codex_adversarial_review",
     description:
-      "Run a steerable, read-only adversarial Codex review that challenges design choices, assumptions, edge cases, and failure modes with structured JSON findings.",
+      "Run a steerable, read-only adversarial Codex review that challenges design choices, assumptions, edge cases, and failure modes with structured JSON findings. Foreground runs automatically move to background after 120s to avoid MCP timeouts.",
     inputSchema: {
       type: "object",
       properties: {
@@ -136,7 +136,7 @@ const TOOLS = [
   {
     name: "codex_rescue",
     description:
-      "Delegate debugging, root-cause investigation, implementation, or follow-up work to a persistent Codex thread (resumable via `codex resume <threadId>`).",
+      "Delegate debugging, root-cause investigation, implementation, or follow-up work to a persistent Codex thread (resumable via `codex resume <threadId>`). Foreground runs automatically move to background after 120s to avoid MCP timeouts.",
     inputSchema: {
       type: "object",
       properties: {
@@ -228,7 +228,9 @@ const TOOLS = [
         timeout_ms: {
           type: "integer",
           minimum: 100,
-          description: "Maximum time to wait in milliseconds when `wait` is true (default: 240000)."
+          maximum: 120000,
+          description:
+            "Maximum time to wait in milliseconds when `wait` is true (default: 60000, max: 120000 to stay safely below the 3m MCP tool timeout)."
         }
       },
       required: ["cwd"],

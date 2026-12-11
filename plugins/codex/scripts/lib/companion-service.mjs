@@ -61,8 +61,24 @@ const ROOT_DIR = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json");
 const VALID_REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
 const MODEL_ALIASES = new Map([["spark", "gpt-5.3-codex-spark"]]);
-const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240_000;
+const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 60_000;
+const MAX_STATUS_WAIT_TIMEOUT_MS = 120_000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 1_000;
+const DEFAULT_FOREGROUND_SOFT_TIMEOUT_MS = 120_000;
+const MAX_FOREGROUND_SOFT_TIMEOUT_MS = 150_000;
+const FOREGROUND_TIMEOUT_SENTINEL = Symbol("foreground-timeout");
+
+function resolveForegroundSoftTimeoutMs(requestedMs = null) {
+  const envOverride = Number(process.env.CODEX_AGY_FOREGROUND_TIMEOUT_MS);
+  if (Number.isFinite(envOverride) && envOverride >= 100) {
+    return Math.min(Math.floor(envOverride), MAX_FOREGROUND_SOFT_TIMEOUT_MS);
+  }
+  const parsed = Number(requestedMs);
+  if (Number.isFinite(parsed) && parsed >= 100) {
+    return Math.min(Math.floor(parsed), MAX_FOREGROUND_SOFT_TIMEOUT_MS);
+  }
+  return DEFAULT_FOREGROUND_SOFT_TIMEOUT_MS;
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -325,12 +341,55 @@ export class CompanionService {
       };
       return {
         payload,
-        rendered: `${job.title} started in the background as ${job.id}. Call codex_job_status (job_id: "${job.id}") to check progress or codex_job_result once finished.\n`,
+        rendered: `${job.title} started in the background as ${job.id}. Call codex_job_status (job_id: "${job.id}", wait: true, timeout_ms: 60000) to wait or codex_job_result once finished.\n`,
         isError: false
       };
     }
 
-    const execution = await runPromise;
+    const softTimeoutMs = resolveForegroundSoftTimeoutMs();
+    let timer = null;
+    const raceOutcome = await Promise.race([
+      runPromise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(FOREGROUND_TIMEOUT_SENTINEL), softTimeoutMs);
+        timer.unref?.();
+      })
+    ]);
+    if (timer) {
+      clearTimeout(timer);
+    }
+
+    if (raceOutcome === FOREGROUND_TIMEOUT_SENTINEL) {
+      // Keep the job running in the background instead of hitting the 3m MCP client deadline.
+      runPromise.catch(() => {});
+      const snapshot = buildSingleJobSnapshot(job.workspaceRoot, job.id);
+      const seconds = Math.max(1, Math.round(softTimeoutMs / 1000));
+      const payload = {
+        jobId: job.id,
+        status: snapshot.job.status,
+        phase: snapshot.job.phase,
+        promotedToBackground: true,
+        title: job.title,
+        summary: job.summary,
+        logFile,
+        progressPreview: snapshot.job.progressPreview
+      };
+      const rendered = [
+        `${job.title} is still running after ${seconds}s and has been moved to the background as ${job.id} to avoid the 3m MCP tool timeout.`,
+        "",
+        renderJobStatusReport(snapshot.job).trimEnd(),
+        "",
+        `Next: call codex_job_status (job_id: "${job.id}", wait: true, timeout_ms: 60000) to keep waiting, or codex_job_result once finished.`,
+        ""
+      ].join("\n");
+      return {
+        payload,
+        rendered,
+        isError: false
+      };
+    }
+
+    const execution = raceOutcome;
     return {
       payload: {
         jobId: job.id,
@@ -617,22 +676,47 @@ export class CompanionService {
 
     if (reference) {
       let snapshot = buildSingleJobSnapshot(cwd, reference);
+      let clamped = false;
+      let requestedTimeout = null;
       if (args.wait && isActiveJobStatus(snapshot.job.status)) {
-        const timeoutMs = Math.max(0, Number(args.timeout_ms) || DEFAULT_STATUS_WAIT_TIMEOUT_MS);
+        requestedTimeout = Number(args.timeout_ms);
+        const rawTimeout =
+          Number.isFinite(requestedTimeout) && requestedTimeout > 0
+            ? Math.floor(requestedTimeout)
+            : DEFAULT_STATUS_WAIT_TIMEOUT_MS;
+        clamped = rawTimeout > MAX_STATUS_WAIT_TIMEOUT_MS;
+        const timeoutMs = Math.min(rawTimeout, MAX_STATUS_WAIT_TIMEOUT_MS);
         const deadline = Date.now() + timeoutMs;
+        const activePromise = this.activeRuns.get(snapshot.job.id)?.promise?.catch(() => {}) ?? null;
+
         while (isActiveJobStatus(snapshot.job.status) && Date.now() < deadline) {
-          await sleep(Math.min(DEFAULT_STATUS_POLL_INTERVAL_MS, Math.max(0, deadline - Date.now())));
+          const remaining = Math.max(0, deadline - Date.now());
+          const stepMs = Math.min(DEFAULT_STATUS_POLL_INTERVAL_MS, remaining);
+          if (activePromise) {
+            await Promise.race([activePromise, sleep(stepMs)]);
+          } else {
+            await sleep(stepMs);
+          }
           snapshot = buildSingleJobSnapshot(cwd, reference);
         }
         snapshot = {
           ...snapshot,
           waitTimedOut: isActiveJobStatus(snapshot.job.status),
-          timeoutMs
+          timeoutMs,
+          timeoutClamped: clamped
         };
+      }
+      let rendered = renderJobStatusReport(snapshot.job);
+      if (snapshot.waitTimedOut) {
+        const waitedSec = Math.max(1, Math.round(snapshot.timeoutMs / 1000));
+        const clampNote = clamped
+          ? ` (clamped from ${Math.floor(requestedTimeout)}ms to stay safely below the 3m MCP tool timeout)`
+          : "";
+        rendered += `\nNote: Job is still ${snapshot.job.status} after waiting ${waitedSec}s${clampNote}. Call codex_job_status again with wait: true (recommended timeout_ms: 60000) to keep waiting, or check again later.\n`;
       }
       return {
         payload: snapshot,
-        rendered: renderJobStatusReport(snapshot.job)
+        rendered
       };
     }
 
