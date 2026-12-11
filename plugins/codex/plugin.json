@@ -1,0 +1,18 @@
+{
+  "name": "codex",
+  "displayName": "Codex Companion",
+  "version": "1.0.0",
+  "description": "Use OpenAI Codex from Antigravity and agy CLI for read-only code reviews, adversarial design challenges, task delegation, background jobs, and session handoffs.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "overstarry",
+    "url": "https://github.com/overstarry"
+  },
+  "homepage": "https://github.com/overstarry/codex-plugin-agy",
+  "repository": "https://github.com/overstarry/codex-plugin-agy",
+  "suggestedPrompts": [
+    "Run a Codex adversarial review on my current changes",
+    "Ask Codex to investigate and fix the failing tests",
+    "Check my Codex setup and active background jobs"
+  ]
+}
